@@ -1,0 +1,8 @@
+# Probe output — contains the local account's subscription dates and Orbs balance
+orbs-probe*.json
+*.local.json
+
+node_modules/
+dist/
+.DS_Store
+Thumbs.db

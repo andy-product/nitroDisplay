@@ -1,0 +1,34 @@
+/* NitroDisplay — badges injected into the DM sidebar nav links */
+
+.vc-nd-badge {
+    margin-left: auto;
+    flex: 0 0 auto;
+    padding: 0 6px;
+    height: 16px;
+    line-height: 16px;
+    border-radius: 8px;
+    font-size: 12px;
+    font-weight: 600;
+    white-space: nowrap;
+    pointer-events: none;
+    background: var(--background-modifier-accent);
+    color: var(--text-muted);
+}
+
+/* Sit inline right after the label instead of hugging the right edge. */
+.vc-nd-badge.vc-nd-inline {
+    margin-left: 6px;
+}
+
+.vc-nd-badge.vc-nd-nitro {
+    color: var(--text-link);
+}
+
+.vc-nd-badge.vc-nd-orbs {
+    color: var(--text-warning, var(--text-link));
+}
+
+/* Nitro expiring soon. */
+.vc-nd-badge.vc-nd-urgent {
+    color: var(--text-danger, #f23f43);
+}
