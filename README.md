@@ -1,22 +1,23 @@
 # NitroDisplay
 
-A Vencord user plugin that puts two badges in Discord's left sidebar:
+一個 Vencord user plugin，在 Discord 左側邊欄放兩個徽章：
 
-- next to **Nitro** — days left on your subscription, as `40 天`
-- next to **商店 / Shop** — your Orbs balance, as `3770 點`
+- **Nitro** 旁邊 —— 剩餘的 Nitro 天數，顯示成 `40 天`，把帳號持有的每一段期間都加起來：
+  付費訂閱，加上用 Orbs 兌換、排在後面等待的時間
+- **商店 / Shop** 旁邊 —— 你的 Orbs 餘額，顯示成 `3770 點`
 
-Both refresh on a timer, whenever the window regains focus, and — for Orbs — the
-moment the balance changes, so spending or earning Orbs updates the badge right away.
+兩者都會定時刷新、視窗重新取得焦點時刷新；Orbs 還會在餘額變動的當下更新，
+所以花掉或賺到 Orbs 時徽章會立刻跟上。
 
-## Requirements
+## 環境需求
 
-- Node.js 18+ and pnpm (`corepack enable pnpm`)
+- Node.js 18 以上，以及 pnpm（`corepack enable pnpm`）
 - Git
 
-Vencord user plugins are compiled into Vencord itself, so installing one means
-building Vencord from source. There is no drop-in file format for them.
+Vencord 的 user plugin 是編譯進 Vencord 本體的，所以安裝一個外掛就等於要從原始碼建置
+Vencord 一次。它沒有可以直接丟進去的檔案格式。
 
-## Install
+## 安裝
 
 ```bash
 git clone https://github.com/Vendicated/Vencord
@@ -29,13 +30,13 @@ pnpm build
 pnpm inject
 ```
 
-`pnpm inject` asks which Discord branch to patch, and needs Discord fully closed
-first — quit it from the system tray, not just the window. Then start Discord and
-enable **NitroDisplay** under Settings → Vencord → Plugins.
+`pnpm inject` 會問你要修補哪個 Discord 分支，執行前必須先把 Discord 完全關閉 ——
+要從系統匣結束，只關視窗不算。接著啟動 Discord，到設定 → Vencord → Plugins
+把 **NitroDisplay** 打開。
 
-While developing, `pnpm watch` rebuilds on save; `Ctrl+R` in Discord reloads it.
+開發時可以用 `pnpm watch`，存檔就重新建置；在 Discord 按 `Ctrl+R` 重載。
 
-## Updating
+## 更新
 
 ```bash
 cd Vencord
@@ -44,70 +45,98 @@ git -C src/userplugins/nitroDisplay pull
 pnpm build
 ```
 
-Re-injecting is only needed if Vencord's installer itself changed.
+只有在 Vencord 的安裝程式本身有變動時，才需要重新 inject。
 
-## Settings
+## 設定
 
-| Setting | Default | Notes |
+| 設定 | 預設 | 說明 |
 | --- | --- | --- |
-| `showNitro` | on | Badge next to the Nitro entry |
-| `showOrbs` | on | Badge next to the Shop entry |
-| `nitroFormat` | `40 天` | Also `剩 40 天`, or the expiry date |
-| `urgentThreshold` | 7 | Days below which the Nitro badge turns red; 0 disables |
-| `inlinePlacement` | off | Sit beside the label instead of hugging the right edge |
-| `refreshMinutes` | 15 | Also refetches whenever the window regains focus |
+| `showNitro` | 開 | Nitro 項目旁的徽章 |
+| `combinePending` | 開 | 把用 Orbs 買的 Nitro 時間算進去；關閉則只顯示訂閱 |
+| `showOrbs` | 開 | 商店項目旁的徽章 |
+| `nitroFormat` | `40 天` | 另有 `剩 40 天`、`40 + 3 = 43 天`（訂閱＋兌換額度），或到期日 |
+| `urgentThreshold` | 7 | 剩餘天數低於此值時 Nitro 徽章轉紅；0 表示關閉 |
+| `inlinePlacement` | 關 | 貼在文字標籤旁邊，而不是靠右對齊 |
+| `refreshMinutes` | 15 | 視窗重新取得焦點時也會重抓 |
 
-QuickCSS can restyle the badges without a rebuild:
+不用重新建置就能改徽章樣式，把以下規則貼進 QuickCSS：
 
 ```css
 .vc-nd-badge { background: transparent; font-size: 11px; }
 .vc-nd-badge.vc-nd-orbs { color: #ffd93d; }
 ```
 
-## How it works
+## 運作方式
 
-**Nitro days** come from `GET /users/@me/billing/subscriptions`. Subscriptions whose
-`current_period_end` is already past are ignored; an active subscription whose
-`items[].plan_id` is a known Nitro plan wins, otherwise the latest future period end
-is used. If the account has no `premiumType`, no request is made and no badge appears.
+**Nitro 天數**是兩個數字相加。
 
-**Orbs** are held internally as a *virtual currency*, which is why nothing named after
-Orbs carries the balance. The plugin reads `VirtualCurrencyStore.getCurrentBalance()`
-and falls back to `GET /users/@me/virtual-currency/balance`, which responds with
-`{ "balance": 3770 }`. It also subscribes to `VIRTUAL_CURRENCY_BALANCE_FETCH_SUCCESS`,
-`VIRTUAL_CURRENCY_BALANCE_UPDATE` and `VIRTUAL_CURRENCY_REDEEM_SUCCESS`, so the badge
-follows the balance without polling for it.
+訂閱的部分來自 `GET /users/@me/billing/subscriptions`：只要這筆記錄屬於 Nitro
+（`items[].plan_id` 在已知的方案清單裡，或 `type: 1`）、不是 `status: 3`（已退款）、
+而且 `current_period_end` 還在未來，它剩下的時間就會被計入。
 
-**Rendering** uses plain DOM nodes appended to the sidebar anchors rather than a webpack
-patch, because Discord renames that module often. Links are matched on `href` first
-(`/store`, `/nitro`, `/premium` for Nitro; `/shop` for the Shop) and on label text as a
-fallback, so the plugin survives class-name churn and a language change. A throttled
-`MutationObserver` re-attaches the badges whenever React re-renders over them.
+兌換的部分根本不是訂閱。用 Orbs 買到的 Nitro 時間是一筆 *fractional premium* 權益 ——
+`EntitlementStore.getUnactivatedFractionalPremiumUnits()` —— 在啟用之前它沒有任何日期，
+只有一個 `skuId`。長度只寫在 sku 自己的文字裡，所以外掛會去打
+`GET /store/published-listings/skus/{skuId}`（`/store/skus/{skuId}` 會回 403），
+從 slug `3-day-nitro-credit` 解析出 `3`，並以 sku 為單位快取結果。已經啟用的單位帶有
+`startsAt` / `endsAt`，就依照那段區間剩下多少來計算。
 
-## Troubleshooting
+再買一張券會多出一個單位，所以兩張 3 天券算 6 天；如果單位自己帶了 `quantity`，
+則改成相乘。同一個單位若同時出現在兩個 store 清單裡，會依 `id` 只計算一次。
 
-**No Nitro badge.** Expected when the account has no Nitro. Otherwise check the console
-for `[NitroDisplay]`. If it is missing only for you, your plan id may not be in
-`NITRO_PLAN_IDS` — the latest-future-period fallback should still cover it, so open an
-issue with the `plan_id` and it can be added.
+所以 40 天的付費訂閱加上一張兌換來的 3 天券會顯示 `43 天`；把 `nitroFormat` 設成
+拆分格式則是 `40 + 3 = 43 天`。滑鼠移到徽章上一律會顯示拆解內容。
+把 `combinePending` 關掉，就只算訂閱。
 
-**No Orbs badge.** Discord may have moved the balance again. `probes/` holds the console
-scripts that located it: paste `probe3.js` into DevTools (Ctrl+Shift+I → Console) and it
-writes a JSON report of every virtual-currency store, action type and route it can find.
-`probe.js` and `probe2.js` cast a wider net if that turns up empty.
+拆分格式把訂閱放在前面，因為正在被消耗的是這一半。付費訂閱還在跑的時候，Discord
+不會啟用兌換券，所以買完的隔天徽章會是 `39 + 3 = 42 天` —— 訂閱天天遞減，券在後面
+排隊等。再買一張動的是右邊的數字，不是左邊：`39 + 6 = 45 天`。
 
-**Nothing in the console.** The ConsoleJanitor plugin can hide warnings; disable it while
-debugging.
+帳號也可能只有兌換券、完全沒有帳單訂閱；這時只會顯示兌換的天數，而 `date` 格式會退回
+成天數，因為等待中的券沒有到期日。如果帳號沒有 `premiumType`，外掛不會發出任何請求，
+也不會出現徽章。
 
-**Badge in the wrong place.** Turn on `inlinePlacement`, or override
-`.vc-nd-badge { margin-left: … }` in QuickCSS.
+**Orbs** 在內部是以*虛擬貨幣*的形式保存的，這就是為什麼任何以 Orbs 命名的東西都拿不到
+餘額。外掛讀 `VirtualCurrencyStore.getCurrentBalance()`，失敗時退回
+`GET /users/@me/virtual-currency/balance`，回應形如 `{ "balance": 3770 }`。
+它同時訂閱了 `VIRTUAL_CURRENCY_BALANCE_FETCH_SUCCESS`、
+`VIRTUAL_CURRENCY_BALANCE_UPDATE` 和 `VIRTUAL_CURRENCY_REDEEM_SUCCESS`，
+所以徽章能跟著餘額走，不必輪詢。
 
-## Notes
+**畫面渲染**是把單純的 DOM 節點掛到側邊欄的連結上，而不是用 webpack patch，
+因為 Discord 很常改那個模組的名字。連結先用 `href` 比對（Nitro 是 `/store`、`/nitro`、
+`/premium`；商店是 `/shop`），比不到再退回用標籤文字，這樣即使 class name 變動或使用者
+換語言，外掛都還能運作。一個節流過的 `MutationObserver` 會在 React 重繪蓋掉徽章時
+把它們重新掛回去。
 
-The reports those probe scripts generate contain your own subscription dates and Orbs
-balance. `.gitignore` keeps `orbs-probe*.json` out of the repository — do not commit or
-share those files.
+## 疑難排解
 
-## License
+**沒有 Nitro 徽章。** 帳號本來就沒有 Nitro 的話，這是正常的。否則請檢查 console 裡的
+`[NitroDisplay]`。如果只有你看不到，可能是你的 plan id 不在 `NITRO_PLAN_IDS` 裡 ——
+「取最晚的未來期間」這個 fallback 照理仍然涵蓋得到，所以請帶著 `plan_id` 開一個 issue，
+就能把它補進清單。
 
-GPL-3.0-or-later, matching Vencord.
+**兌換的天數沒有被算進去。** 外掛每次刷新都會記錄兩個來源：
+`[NitroDisplay] billing subscriptions` 和 `[NitroDisplay] fractional premium`。
+如果權益存在卻加了 0 天，代表 sku 的文字沒有比對成功 —— log 裡會有一則
+`no day count in sku` 警告，並附上 slug。`probes/probe4.js` 和 `probes/probe5.js`
+可以重新在帳單、權益與商店這幾條路徑上做一次唯讀的搜尋。
+
+**沒有 Orbs 徽章。** Discord 可能又把餘額搬家了。`probes/` 裡放著當初找到它的 console
+腳本：把 `probe3.js` 貼進 DevTools（Ctrl+Shift+I → Console），它會輸出一份 JSON 報告，
+列出所有它找得到的虛擬貨幣 store、action type 和路徑。如果這份是空的，
+`probe.js` 和 `probe2.js` 撒的網更大。
+
+**console 裡什麼都沒有。** ConsoleJanitor 外掛會把警告藏起來，除錯時請先停用它。
+
+**徽章位置不對。** 打開 `inlinePlacement`，或在 QuickCSS 裡覆寫
+`.vc-nd-badge { margin-left: … }`。
+
+## 注意
+
+那些 probe 腳本產生的報告含有你自己的訂閱日期和 Orbs 餘額。`.gitignore` 已經把
+`orbs-probe*.json` 排除在版本庫之外 —— 請不要 commit 或分享這些檔案。
+
+## 授權
+
+GPL-3.0-or-later，與 Vencord 一致。

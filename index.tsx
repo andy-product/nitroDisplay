@@ -1,8 +1,13 @@
 /*
  * NitroDisplay — Vencord user plugin
  *
- * Shows the remaining days of the current Nitro subscription next to the Nitro
- * entry in the DM sidebar, and the current Orbs balance next to the Shop entry.
+ * Shows the remaining days of Nitro next to the Nitro entry in the DM sidebar,
+ * and the current Orbs balance next to the Shop entry.
+ *
+ * "Remaining days" is the paid subscription plus time bought with Orbs. Redeemed
+ * time is not a subscription: it is an unactivated *fractional premium* entitlement
+ * on EntitlementStore, holding only a sku id — the length lives in the sku slug
+ * ("3-day-nitro-credit"), which has to be fetched from the store listing.
  *
  * Neither number has a documented API. Nitro comes from the billing subscriptions
  * endpoint. Orbs are held internally as a "virtual currency", so the balance lives
@@ -35,9 +40,27 @@ const NITRO_PLAN_IDS = new Set([
     "1275417129743126562", "1275417281639387146"
 ]);
 
-const SUBSCRIPTION_STATUS_ACTIVE = 1;
+/** Refunded / revoked. Such a record can still carry a future period end, so it must not be counted. */
+const SUBSCRIPTION_STATUS_INACTIVE = 3;
+/** Premium (Nitro). Used when a record carries a plan id this plugin does not know. */
+const SUBSCRIPTION_TYPE_PREMIUM = 1;
 
 const VirtualCurrencyStore = findStoreLazy("VirtualCurrencyStore");
+/** Holds the fractional premium units — Nitro time bought with Orbs, activated or not. */
+const EntitlementStore = findStoreLazy("EntitlementStore");
+
+/** Carries the sku behind a fractional premium unit. /store/skus/{id} answers 403. */
+const SKU_LISTING_ENDPOINT = (skuId: string) => `/store/published-listings/skus/${skuId}`;
+
+/** "3-day-nitro-credit", "3天 Nitro 點數" — the length is only in the sku's own text. */
+const SKU_DAYS_PATTERNS = [/(\d+)\s*-?\s*day/i, /(\d+)\s*天/];
+
+/** Dispatches after which the redeemed-time entitlements are worth re-reading. */
+const ENTITLEMENT_ACTIONS = [
+    "ENTITLEMENT_CREATE",
+    "ENTITLEMENT_UPDATE",
+    "ENTITLEMENT_DELETE"
+] as const;
 
 /** Fallback for when the store has not been populated yet. Responds with { balance }. */
 const ORBS_ENDPOINT = "/users/@me/virtual-currency/balance";
@@ -68,9 +91,16 @@ const settings = definePluginSettings({
         options: [
             { label: "40 天", value: "days", default: true },
             { label: "剩 40 天", value: "daysLong" },
+            { label: "40 + 3 = 43 天（訂閱＋兌換額度）", value: "split" },
             { label: "10/16（到期日）", value: "date" }
         ],
         onChange: () => applyBadges()
+    },
+    combinePending: {
+        type: OptionType.BOOLEAN,
+        description: "把用 Orbs 兌換、尚未消耗的天數一起算進去",
+        default: true,
+        onChange: () => void update()
     },
     urgentThreshold: {
         type: OptionType.NUMBER,
@@ -93,6 +123,9 @@ const settings = definePluginSettings({
 });
 
 let nitroEndMs: number | null = null;
+let nitroDays: number | null = null;
+let subscriptionDays = 0;
+let pendingDays = 0;
 let orbsBalance: number | null = null;
 
 let observer: MutationObserver | null = null;
@@ -101,28 +134,165 @@ let applyQueued = false;
 
 /* ------------------------------------------------------------------ data -- */
 
-async function fetchNitroEnd(): Promise<number | null> {
+/** Store values are Date-like wrappers; REST values are strings. */
+function toMs(value: any): number | null {
+    if (value == null) return null;
+    if (typeof value === "number") return Number.isFinite(value) ? value : null;
+    if (typeof value === "string") {
+        const ms = Date.parse(value);
+        return Number.isFinite(ms) ? ms : null;
+    }
+    if (typeof value.toDate === "function") return toMs(value.toDate());
+
+    const ms = Number(value.valueOf?.());
+    return Number.isFinite(ms) ? ms : null;
+}
+
+/** skuId -> days. A sku's length never changes, so one lookup per sku is enough. */
+const skuDaysCache = new Map<string, number>();
+
+async function fetchSkuDays(skuId: string): Promise<number> {
+    if (skuId === "") return 0;
+
+    const cached = skuDaysCache.get(skuId);
+    if (cached !== undefined) return cached;
+
+    let days = 0;
+    try {
+        const res = await RestAPI.get({ url: SKU_LISTING_ENDPOINT(skuId) });
+        const sku = res.body?.sku ?? res.body;
+
+        for (const text of [sku?.slug, sku?.name, res.body?.summary]) {
+            if (typeof text !== "string") continue;
+
+            const hit = SKU_DAYS_PATTERNS.map(re => re.exec(text)).find(Boolean);
+            if (hit != null) {
+                days = Number(hit[1]);
+                break;
+            }
+        }
+
+        if (days === 0) {
+            // Do not cache a miss — the next refresh should try the sku again.
+            logger.warn("no day count in sku", skuId, sku?.slug, sku?.name);
+            return 0;
+        }
+    } catch (err) {
+        logger.error("failed to read sku", skuId, err);
+        return 0;
+    }
+
+    skuDaysCache.set(skuId, days);
+    return days;
+}
+
+/**
+ * Nitro time bought with Orbs. It arrives as a fractional premium entitlement that
+ * carries no length of its own — only a sku id — until it is activated, at which
+ * point it gets startsAt/endsAt and the paid subscription pauses behind it.
+ */
+async function fetchRedeemedDays(): Promise<number> {
+    const unactivated: any[] = EntitlementStore?.getUnactivatedFractionalPremiumUnits?.() ?? [];
+    const active: any[] = EntitlementStore?.getFractionalPremium?.() ?? [];
+
+    logger.debug("fractional premium", { unactivated, active });
+
+    const now = Date.now();
+    const seen = new Set<string>();
+
+    let days = 0;
+
+    // The same unit can surface in both lists once it is activated, so it is counted once.
+    for (const unit of [...active, ...unactivated]) {
+        if (unit?.consumed === true || unit?.deleted === true) continue;
+
+        const id = String(unit?.id ?? "");
+        if (id !== "" && seen.has(id)) continue;
+        if (id !== "") seen.add(id);
+
+        const start = toMs(unit?.startsAt);
+        const end = toMs(unit?.endsAt);
+
+        // A unit that has been started carries its own window; count what is left of it.
+        if (end !== null) {
+            days += Math.ceil(Math.max(0, end - Math.max(start ?? now, now)) / DAY_MS);
+            continue;
+        }
+
+        // Not started yet: no dates at all, only the sku, whose text holds the length.
+        // A repeat purchase may arrive as a second unit or as a count on this one.
+        const quantity = Number(unit?.quantity ?? unit?.amount ?? 1);
+        days += await fetchSkuDays(String(unit?.skuId ?? "")) * (Number.isFinite(quantity) && quantity > 0 ? quantity : 1);
+    }
+
+    return days;
+}
+
+interface NitroTime {
+    /** Latest subscription period end, used for the date format. Null with credits only. */
+    endMs: number | null;
+    /** Remaining days on the subscriptions themselves. */
+    subscriptionDays: number;
+    /** Days bought with Orbs, running or still waiting. */
+    pendingDays: number;
+}
+
+const NO_NITRO: NitroTime = { endMs: null, subscriptionDays: 0, pendingDays: 0 };
+
+function isNitroSubscription(sub: any): boolean {
+    if (Array.isArray(sub?.items) && sub.items.some((item: any) => NITRO_PLAN_IDS.has(String(item?.plan_id)))) return true;
+    if (Array.isArray(sub?.plan_ids) && sub.plan_ids.some((id: any) => NITRO_PLAN_IDS.has(String(id)))) return true;
+    // Redeemed time can carry a plan id that is not in the list above.
+    return sub?.type === SUBSCRIPTION_TYPE_PREMIUM;
+}
+
+async function fetchNitro(): Promise<NitroTime> {
     const user = UserStore.getCurrentUser();
-    if (!user?.premiumType) return null;
+    if (!user?.premiumType) return NO_NITRO;
+
+    const combine = settings.store.combinePending;
+    // Read first: an account can hold redeemed days with no billing subscription at all.
+    const pendingDays = combine ? await fetchRedeemedDays() : 0;
 
     const res = await RestAPI.get({ url: "/users/@me/billing/subscriptions" });
     const subs: any[] = Array.isArray(res.body) ? res.body : [];
+    logger.debug("billing subscriptions", subs);
 
-    let preferred: number | null = null;
-    let fallback: number | null = null;
+    const now = Date.now();
+    const seen = new Set<string>();
+
+    let endMs: number | null = null;
+    let latestOnlyMs = 0;
+    let totalMs = 0;
 
     for (const sub of subs) {
+        const id = String(sub?.id ?? "");
+        if (id !== "" && seen.has(id)) continue;
+        if (id !== "") seen.add(id);
+
         const end = Date.parse(sub?.current_period_end ?? "");
-        if (!Number.isFinite(end) || end <= Date.now()) continue;
+        if (!Number.isFinite(end) || end <= now) continue;
+        if (sub?.status === SUBSCRIPTION_STATUS_INACTIVE) continue;
+        if (!isNitroSubscription(sub)) continue;
 
-        const isNitro = Array.isArray(sub.items) && sub.items.some((item: any) => NITRO_PLAN_IDS.has(String(item?.plan_id)));
-        const isActive = sub?.status === SUBSCRIPTION_STATUS_ACTIVE;
+        // A period that has not started yet — redeemed time queued behind the one
+        // currently running — counts in full; a running period counts from now.
+        const start = Date.parse(sub?.current_period_start ?? "");
+        const from = Number.isFinite(start) ? Math.max(start, now) : now;
 
-        if (isNitro && isActive) preferred = Math.max(preferred ?? 0, end);
-        else fallback = Math.max(fallback ?? 0, end);
+        totalMs += end - from;
+
+        if (end > (endMs ?? 0)) {
+            endMs = end;
+            latestOnlyMs = end - now;
+        }
     }
 
-    return preferred ?? fallback;
+    if (endMs === null) return pendingDays > 0 ? { endMs: null, subscriptionDays: 0, pendingDays } : NO_NITRO;
+
+    const ms = combine ? totalMs : latestOnlyMs;
+
+    return { endMs, subscriptionDays: Math.max(0, Math.ceil(ms / DAY_MS)), pendingDays };
 }
 
 function readOrbsFromStore(): number | null {
@@ -144,13 +314,24 @@ async function fetchOrbs(): Promise<number | null> {
 async function update() {
     if (settings.store.showNitro) {
         try {
-            nitroEndMs = await fetchNitroEnd();
+            const nitro = await fetchNitro();
+
+            nitroEndMs = nitro.endMs;
+            subscriptionDays = nitro.subscriptionDays;
+            pendingDays = nitro.pendingDays;
+            nitroDays = subscriptionDays + pendingDays > 0 ? subscriptionDays + pendingDays : null;
         } catch (err) {
             logger.error("failed to read the Nitro subscription", err);
             nitroEndMs = null;
+            nitroDays = null;
+            subscriptionDays = 0;
+            pendingDays = 0;
         }
     } else {
         nitroEndMs = null;
+        nitroDays = null;
+        subscriptionDays = 0;
+        pendingDays = 0;
     }
 
     if (settings.store.showOrbs) {
@@ -178,15 +359,25 @@ function onBalanceChanged() {
 /* -------------------------------------------------------------- rendering -- */
 
 function formatNitro(): string | null {
-    if (nitroEndMs === null) return null;
+    if (nitroDays === null) return null;
 
-    const days = Math.max(0, Math.ceil((nitroEndMs - Date.now()) / DAY_MS));
+    const days = nitroDays;
 
     switch (settings.store.nitroFormat) {
         case "daysLong": return `剩 ${days} 天`;
-        case "date": return new Date(nitroEndMs).toLocaleDateString(undefined, { month: "2-digit", day: "2-digit" });
+        case "split": return pendingDays > 0 ? `${subscriptionDays} + ${pendingDays} = ${days} 天` : `${days} 天`;
+        // Redeemed days have no date of their own, so the date is the subscription's.
+        case "date": return nitroEndMs === null ? `${days} 天` : new Date(nitroEndMs).toLocaleDateString(undefined, { month: "2-digit", day: "2-digit" });
         default: return `${days} 天`;
     }
+}
+
+/** Hover text, so the split is readable whichever format is chosen. */
+function nitroTooltip(): string | null {
+    if (nitroDays === null) return null;
+    if (pendingDays <= 0) return `Nitro 訂閱剩 ${subscriptionDays} 天`;
+    if (subscriptionDays <= 0) return `Orbs 兌換剩 ${pendingDays} 天`;
+    return `訂閱 ${subscriptionDays} 天 ＋ Orbs 兌換 ${pendingDays} 天 = ${nitroDays} 天`;
 }
 
 function formatOrbs(): string | null {
@@ -224,7 +415,7 @@ function findLink(hrefRe: RegExp, textRe: RegExp): HTMLElement | null {
 const findNitroLink = () => findLink(/^\/(store|nitro|premium)(\/|\?|$)/, /^nitro$/i);
 const findShopLink = () => findLink(/^\/shop(\/|\?|$)/, /^(shop|商店|商城|ショップ|상점)$/i);
 
-function setBadge(anchor: HTMLElement | null, cls: string, text: string | null, urgent = false) {
+function setBadge(anchor: HTMLElement | null, cls: string, text: string | null, urgent = false, tooltip: string | null = null) {
     if (!anchor) return;
 
     let badge = anchor.querySelector<HTMLElement>(`.${BADGE_CLASS}.${cls}`);
@@ -248,6 +439,9 @@ function setBadge(anchor: HTMLElement | null, cls: string, text: string | null, 
 
     if (badge.className !== className) badge.className = className;
     if (badge.textContent !== text) badge.textContent = text;
+
+    const title = tooltip ?? "";
+    if (badge.title !== title) badge.title = title;
 }
 
 function applyBadges() {
@@ -255,10 +449,9 @@ function applyBadges() {
     const orbsText = settings.store.showOrbs ? formatOrbs() : null;
 
     const threshold = settings.store.urgentThreshold;
-    const urgent = nitroEndMs !== null && threshold > 0
-        && (nitroEndMs - Date.now()) / DAY_MS < threshold;
+    const urgent = nitroDays !== null && threshold > 0 && nitroDays < threshold;
 
-    setBadge(findNitroLink(), NITRO_CLASS, nitroText, urgent);
+    setBadge(findNitroLink(), NITRO_CLASS, nitroText, urgent, nitroTooltip());
     setBadge(findShopLink(), ORBS_CLASS, orbsText);
 }
 
@@ -300,6 +493,7 @@ export default definePlugin({
 
         window.addEventListener("focus", onFocus);
         for (const action of ORBS_ACTIONS) FluxDispatcher.subscribe(action as any, onBalanceChanged);
+        for (const action of ENTITLEMENT_ACTIONS) FluxDispatcher.subscribe(action as any, onFocus);
 
         restartTimer();
         void update();
@@ -311,12 +505,16 @@ export default definePlugin({
 
         window.removeEventListener("focus", onFocus);
         for (const action of ORBS_ACTIONS) FluxDispatcher.unsubscribe(action as any, onBalanceChanged);
+        for (const action of ENTITLEMENT_ACTIONS) FluxDispatcher.unsubscribe(action as any, onFocus);
 
         if (timer !== null) clearInterval(timer);
         timer = null;
 
         removeBadges();
         nitroEndMs = null;
+        nitroDays = null;
+        subscriptionDays = 0;
+        pendingDays = 0;
         orbsBalance = null;
     }
 });
